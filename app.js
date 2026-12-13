@@ -14,6 +14,8 @@ const HUES = ['#0a84ff', '#34c759', '#ff9f0a', '#ff453a', '#bf5af2', '#5e5ce6', 
 const JAMO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
 const JAMO_RE = /^[\u3131-\u314e]+$/;
 
+const APP_VERSION = 11;
+
 const DB_BASE = 'https://api.manana.kr/karaoke';
 const BRANDS = { tj: 'TJ', kumyoung: '금영', dam: 'DAM', joysound: 'JOY' };
 const BRAND_RANK = { tj: 0, kumyoung: 1, dam: 2, joysound: 3 };
@@ -250,6 +252,163 @@ function cacheDbItems(items) {
 
 const cacheHit = ([brand, no, title, singer]) => ({ brand, no, title, singer });
 
+/* ---------------- 로컬 곡 인덱스 (data/db.json, 10만곡) ---------------- */
+const IDX_DB = 'karaoke-index';
+const IDX_STORE = 'rows';
+const idx = { rows: null, hay: null, cho: null, loading: null, savedAt: null };
+
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDX_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(IDX_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet(key) {
+  try {
+    const db = await idbOpen();
+    return await new Promise((resolve, reject) => {
+      const r = db.transaction(IDX_STORE).objectStore(IDX_STORE).get(key);
+      r.onsuccess = () => resolve(r.result || null);
+      r.onerror = () => reject(r.error);
+    });
+  } catch (err) {
+    return null;
+  }
+}
+
+async function idbSet(key, value) {
+  try {
+    const db = await idbOpen();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDX_STORE, 'readwrite');
+      tx.objectStore(IDX_STORE).put(value, key);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (err) {
+    /* IndexedDB 불가(사생활 모드 등) → 메모리만 사용 */
+  }
+}
+
+function buildIndexTables(rows) {
+  const hay = new Array(rows.length);
+  const cho = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const text = `${row[1]}${row[2]}`;
+    hay[i] = norm(text);
+    cho[i] = choseong(text);
+  }
+  idx.hay = hay;
+  idx.cho = cho;
+}
+
+async function loadIndex() {
+  if (idx.rows) return idx.rows;
+  if (idx.loading) return idx.loading;
+  idx.loading = (async () => {
+    let metaV = null;
+    try {
+      const m = await fetch(`data/db.meta.json?ts=${Date.now()}`, { cache: 'no-store' });
+      if (m.ok) metaV = (await m.json()).v;
+    } catch (err) {
+      /* 오프라인 */
+    }
+
+    const stored = await idbGet('db');
+    let rows = stored && stored.rows;
+
+    if (!rows || (metaV && String(stored.v) !== String(metaV))) {
+      try {
+        const res = await fetch(`data/db.json?ts=${Date.now()}`);
+        if (res.ok) {
+          rows = await res.json();
+          await idbSet('db', { v: metaV || String(Date.now()), rows });
+        }
+      } catch (err) {
+        /* 실패 시 저장본 유지 */
+      }
+    }
+
+    if (!rows) rows = [];
+    idx.rows = rows;
+    buildIndexTables(rows);
+    return rows;
+  })();
+  return idx.loading;
+}
+
+/* 로컬 즉시 검색 → null 이면 인덱스 없음 */
+function searchIndex(term, limit = 8) {
+  const rows = idx.rows;
+  if (!rows || !rows.length) return null;
+  const isJamo = JAMO_RE.test(term);
+  const compact = norm(term);
+  const tokens = term.trim().split(/\s+/).map(norm).filter(Boolean);
+  if (!compact) return [];
+
+  const picked = [];
+  for (let i = 0; i < rows.length; i++) {
+    const ok = isJamo ? idx.cho[i].includes(term) : tokens.every((t) => idx.hay[i].includes(t));
+    if (!ok) continue;
+    picked.push(i);
+    if (picked.length >= 600) break;
+  }
+
+  const scored = picked.map((i) => {
+    const [no, title, singer, brand] = rows[i];
+    const nt = norm(title);
+    let s = 0;
+    if (nt === compact) s += 100;
+    else if (nt.startsWith(compact)) s += 55;
+    else if (nt.includes(compact)) s += 25;
+    if (norm(singer).includes(compact)) s += 20;
+    if (/^[[(【]/.test(title.trim())) s -= 25;
+    if (/(カラオケ|メドレー|オルゴール|ピアノ|インスト|歌ってみた|名演|サビカラ)/.test(title)) s -= 60;
+    s -= Math.min(nt.length, 40) * 0.3;
+    if (brand !== 'tj') s -= 2;
+    return { s, i };
+  });
+
+  scored.sort((a, b) => b.s - a.s);
+  return scored.slice(0, limit).map(({ i }) => {
+    const [no, title, singer, brand] = rows[i];
+    return { brand, no, title, singer };
+  });
+}
+
+/* 같은 검색어는 즉시 (기기 저장) */
+const Q_CACHE_KEY = 'karaoke.qCache.v1';
+let qCache = new Map();
+
+try {
+  const raw = localStorage.getItem(Q_CACHE_KEY);
+  if (raw) for (const [k, v] of JSON.parse(raw)) qCache.set(k, v);
+} catch (err) {
+  qCache = new Map();
+}
+
+function rememberQuery(term, items) {
+  const trimmed = items.slice(0, 120);
+  qCache.set(term, trimmed);
+  if (qCache.size > 200) {
+    const drop = qCache.size - 200;
+    let i = 0;
+    for (const k of qCache.keys()) {
+      if (i++ >= drop) break;
+      qCache.delete(k);
+    }
+  }
+  try {
+    localStorage.setItem(Q_CACHE_KEY, JSON.stringify([...qCache]));
+  } catch (err) {
+    /* ignore */
+  }
+}
+
 /* 제목/가수로 노래방 DB 조회 → { items: [{brand,no,title,singer}], cacheOnly } */
 async function searchDb(q, limit = 6) {
   const term = q.trim();
@@ -263,26 +422,33 @@ async function searchDb(q, limit = 6) {
     return { items: items.slice(0, limit), cacheOnly: true };
   }
 
-  // API는 공백이 들어간 쿼리에 빈 결과를 준다 → 공백 제거본으로 조회, 실패 시 단어별 재조회
+  const hitQ = qCache.get(term);
+  if (hitQ) return { items: hitQ.slice(0, limit), cacheOnly: false };
+
+  // API는 공백이 들어간 쿼리에 빈 결과를 준다 → 공백 제거본으로 조회
   const compact = term.replace(/\s+/g, '');
-  const variants = [compact];
+
+  // 제목 조회 먼저, 결과가 적을 때만 가수 조회 추가 (요청 수 절반)
+  const byTitle = await fetchJson(`${DB_BASE}/song/${encodeURIComponent(compact)}.json`).catch(() => []);
+  let all = Array.isArray(byTitle) ? byTitle : [];
+
+  if (all.length < 4) {
+    const bySinger = await fetchJson(`${DB_BASE}/singer/${encodeURIComponent(compact)}.json`).catch(() => []);
+    if (Array.isArray(bySinger)) all = all.concat(bySinger);
+  }
+
+  // 공백으로 나뉜 검색어는 단어별로도 시도
   const parts = term.split(/\s+/).filter((p) => p.length > 1);
-  if (parts.length > 1) variants.push(...parts);
+  if (all.length < 4 && parts.length > 1) {
+    for (const p of parts) {
+      const more = await fetchJson(`${DB_BASE}/song/${encodeURIComponent(p)}.json`).catch(() => []);
+      if (Array.isArray(more)) all = all.concat(more);
+    }
+  }
 
-  const lists = await Promise.all(
-    variants.map(async (v) => {
-      const enc = encodeURIComponent(v);
-      const [byTitle, bySinger] = await Promise.all([
-        fetchJson(`${DB_BASE}/song/${enc}.json`).catch(() => []),
-        fetchJson(`${DB_BASE}/singer/${enc}.json`).catch(() => []),
-      ]);
-      return [...(Array.isArray(byTitle) ? byTitle : []), ...(Array.isArray(bySinger) ? bySinger : [])];
-    })
-  );
-
-  const all = lists.flat();
   restoreSpacing(all);
   cacheDbItems(all);
+  rememberQuery(term, all);
   return { items: rankDb(all, term, limit), cacheOnly: false };
 }
 
@@ -677,26 +843,38 @@ function openSongSheet(song, prefill) {
           return;
         }
         hitsTimer = setTimeout(async () => {
-          paintHits('<div class="hitsmsg">노래방 번호 찾는 중…</div>');
-          let res = { items: [], cacheOnly: false };
-          try {
-            res = await searchDb(v);
-          } catch (err) {
-            if (my !== hitsSeq) return;
-            paintHits('<div class="hitsmsg">DB 연결 실패 · 번호는 직접 입력해도 돼요</div>');
-            return;
-          }
+          let items = [];
+          let note = '';
+
+          // 1) 기기에 내려받은 곡 인덱스에서 즉시 검색
+          if (!idx.rows) paintHits('<div class="hitsmsg">곡 인덱스 불러오는 중… (최초 1회)</div>');
+          await loadIndex();
           if (my !== hitsSeq) return;
-          const items = res.items;
+
+          const local = searchIndex(v);
+          if (local && local.length) {
+            items = local;
+          } else {
+            // 2) 인덱스에 없으면 온라인 DB 보조 조회
+            paintHits('<div class="hitsmsg">더 찾는 중…</div>');
+            try {
+              const res = await searchDb(v);
+              items = res.items;
+              if (res.cacheOnly) note = '<div class="hitsmsg">저장된 검색 기록에서 찾음</div>';
+            } catch (err) {
+              if (my !== hitsSeq) return;
+              paintHits('<div class="hitsmsg">검색 실패 · 번호는 직접 입력해도 돼요</div>');
+              return;
+            }
+            if (my !== hitsSeq) return;
+          }
+
           if (!items.length) {
             paintHits(
-              res.cacheOnly
-                ? '<div class="hitsmsg">초성은 이 기기에 쌓인 검색 기록에서만 찾아요 · 글자를 하나 더 넣어 보세요</div>'
-                : '<div class="hitsmsg">DB에 없음 · 그대로 저장하고 번호는 나중에 넣어도 돼요</div>'
+              `<div class="hitsmsg">DB에 없음 · 그대로 저장하고 번호는 나중에 넣어도 돼요<br><a class="linkbtn" href="https://www.tjmedia.com/tjsong/song_search_list.asp?strType=0&strText=${encodeURIComponent(v)}" target="_blank" rel="noopener">TJ 사이트에서 찾기</a></div>`
             );
             return;
           }
-          const note = res.cacheOnly ? '<div class="hitsmsg">저장된 검색 기록에서 찾음</div>' : '';
           paintHits(items.map((it, i) => dbHitRow(it, i)).join('') + note);
           $$('.dbrow', hits).forEach((el) => {
             el.addEventListener('click', () => {
@@ -710,7 +888,7 @@ function openSongSheet(song, prefill) {
               paintHits(`<div class="hitsmsg ok">${esc(BRANDS[it.brand] || it.brand)} ${esc(it.no)} 채움 · 태그만 골라 저장</div>`);
             });
           });
-        }, 380);
+        }, 150);
       });
 
       chips.addEventListener('click', (e) => {
@@ -1194,8 +1372,37 @@ document.addEventListener('click', (e) => {
 load();
 render();
 
+/* 첫 검색이 바로 뜨도록 인덱스를 미리 받아둔다 */
+const warmIndex = () => loadIndex().catch(() => {});
+if ('requestIdleCallback' in window) requestIdleCallback(warmIndex, { timeout: 5000 });
+else setTimeout(warmIndex, 2500);
+
 if ('serviceWorker' in navigator && !/[?&]dev\b/.test(location.search)) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('sw.js').catch((err) => console.warn('SW 등록 실패', err));
   });
 }
+
+/* 배포 반영이 늦게 보이는 문제 완화: 새 버전이 있으면 배너로 알림 */
+function checkVersion() {
+  fetch(`version.json?ts=${Date.now()}`, { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (!d || !d.v || d.v === APP_VERSION) return;
+      if (document.getElementById('updatebar')) return;
+      const bar = document.createElement('div');
+      bar.id = 'updatebar';
+      bar.className = 'updatebar';
+      bar.innerHTML = '<span>새 버전이 있어요</span><button type="button">새로고침</button>';
+      bar.querySelector('button').addEventListener('click', () => {
+        if (navigator.serviceWorker && navigator.serviceWorker.getRegistration) {
+          navigator.serviceWorker.getRegistration().then((r) => r && r.update()).catch(() => {});
+        }
+        location.reload();
+      });
+      document.body.appendChild(bar);
+    })
+    .catch(() => {});
+}
+
+window.addEventListener('load', () => setTimeout(checkVersion, 1200));

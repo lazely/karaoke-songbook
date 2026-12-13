@@ -1,5 +1,5 @@
-const CACHE = 'karaoke-v8';
-const ASSETS = ['./', './index.html', './styles.css?v=8', './app.js?v=8', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
+const CACHE = 'karaoke-v11';
+const ASSETS = ['./', './index.html', './styles.css?v=11', './app.js?v=11', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
@@ -27,7 +27,8 @@ self.addEventListener('fetch', (e) => {
     (async () => {
       const cache = await caches.open(CACHE);
       try {
-        const res = await fetch(req);
+        // 내비게이션은 HTTP 캐시를 건너뛰고 항상 최신 HTML을 받아온다 (배포 반영 지연 방지)
+        const res = await fetch(req, { cache: req.mode === 'navigate' ? 'no-store' : 'default' });
         if (res && res.ok) cache.put(req, res.clone());
         return res;
       } catch (err) {
