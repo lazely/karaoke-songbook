@@ -68,12 +68,14 @@ await Promise.all(Array.from({ length: CONCURRENCY }, () => worker(queue)));
 
 const rows = [...byKey.values()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 const fs = await import('node:fs');
+const zlib = await import('node:zlib');
 fs.mkdirSync('data', { recursive: true });
 const brands = {};
 for (const r of rows) brands[r[3]] = (brands[r[3]] || 0) + 1;
 
 const json = JSON.stringify(rows);
-fs.writeFileSync('data/db.json', json);
+const gz = zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 9 });
+fs.writeFileSync('data/db.json.gz', gz);
 fs.writeFileSync('data/db.meta.json', JSON.stringify({ v: Date.now(), count: rows.length, brands }));
 console.log('months:', fetched, '| raw entries:', entries, '| unique:', rows.length, '| brands:', JSON.stringify(brands));
-console.log('size:', (json.length / 1024 / 1024).toFixed(2), 'MB  → data/db.json');
+console.log('raw', (json.length/1024/1024).toFixed(2), 'MB → gz', (gz.length/1024/1024).toFixed(2), 'MB (data/db.json.gz)');

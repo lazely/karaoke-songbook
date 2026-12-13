@@ -14,7 +14,7 @@ const HUES = ['#0a84ff', '#34c759', '#ff9f0a', '#ff453a', '#bf5af2', '#5e5ce6', 
 const JAMO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
 const JAMO_RE = /^[\u3131-\u314e]+$/;
 
-const APP_VERSION = 11;
+const APP_VERSION = 12;
 
 const DB_BASE = 'https://api.manana.kr/karaoke';
 const BRANDS = { tj: 'TJ', kumyoung: '금영', dam: 'DAM', joysound: 'JOY' };
@@ -323,13 +323,15 @@ async function loadIndex() {
 
     if (!rows || (metaV && String(stored.v) !== String(metaV))) {
       try {
-        const res = await fetch(`data/db.json?ts=${Date.now()}`);
+        const res = await fetch(`data/db.json.gz?ts=${Date.now()}`);
         if (res.ok) {
-          rows = await res.json();
+          if (typeof DecompressionStream === 'undefined') throw new Error('no DecompressionStream');
+          const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
+          rows = await new Response(stream).json();
           await idbSet('db', { v: metaV || String(Date.now()), rows });
         }
       } catch (err) {
-        /* 실패 시 저장본 유지 */
+        /* 실패 시 저장본 유지 (없으면 온라인 DB 모드) */
       }
     }
 
